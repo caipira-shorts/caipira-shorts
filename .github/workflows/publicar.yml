@@ -1,1 +1,71 @@
 
+name: publicar-caipira
+
+on:
+  schedule:
+    - cron: "17 12,22 * * *"   # 2 vídeos por dia (horário UTC)
+  workflow_dispatch:
+    inputs:
+      tema:
+        description: "Tema (vazio = próximo da lista temas.txt)"
+        required: false
+      testar:
+        description: "Só renderizar, sem publicar"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publicar-caipira
+  cancel-in-progress: false
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar ffmpeg e fonte
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-montserrat
+
+      - run: pip install -r requirements.txt
+
+      - name: Gerar e publicar
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_TOKEN: ${{ secrets.IG_TOKEN }}
+          DESTINOS: youtube   # troque por youtube,instagram quando o Instagram estiver pronto
+          PRIVACY_STATUS: private
+          TESTAR: ${{ (github.event_name == 'workflow_dispatch' && inputs.testar) && '1' || '0' }}
+          TEMA: ${{ inputs.tema }}
+        run: python pipeline.py
+
+      - name: Guardar vídeo e roteiro
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: short
+          path: saida/
+          if-no-files-found: ignore
+
+      - name: Salvar estado dos temas
+        if: success()
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@users.noreply.github.com"
+          mkdir -p estado
+          git add estado/
+          git diff --cached --quiet || (git commit -m "estado: tema usado" && git push)
