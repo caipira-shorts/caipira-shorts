@@ -1,7 +1,7 @@
 """Pipeline do canal caipira (Seu Tião): tema -> roteiro (Gemini) -> voz (edge-tts)
 -> imagens por cena -> vídeo 1080x1920 (ffmpeg) -> YouTube.
 Roda inteiro no GitHub Actions."""
-import asyncio, json, os, pathlib, subprocess, sys, time, urllib.parse
+import asyncio, json, os, pathlib, subprocess, sys, time
 
 import edge_tts
 import requests
@@ -22,10 +22,6 @@ DESTINOS = [d.strip() for d in os.environ.get("DESTINOS", "youtube").split(",") 
 GRAPH = "https://graph.facebook.com/v25.0"
 
 # O Seu Tião é um desenho fixo (tiao_fechada.png / tiao_aberta.png); a IA faz só o cenário.
-CENARIO = ("painterly background, Brazilian countryside, soft brush strokes, warm golden light, "
-           "vertical 9:16, empty scenery, no people, no characters, no faces, no text, no letters")
-
-
 # ---------- tema ----------
 def proximo_tema():
     if TEMA_FORCADO:
@@ -103,29 +99,10 @@ def duracao(caminho):
     return float(r.stdout.strip())
 
 
-# ---------- imagens ----------
-def baixar_imagem(cena, i):
-    caminho = TMP / f"cena{i:02d}.jpg"
-    prompt = f"2D cartoon background illustration, {cena}, {CENARIO}"
-    url = ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt) +
-           f"?width=720&height=1280&nologo=true&seed={1000 + i}")
-    for t in range(4):
-        try:
-            r = requests.get(url, timeout=120)
-            if r.ok and r.headers.get("content-type", "").startswith("image"):
-                caminho.write_bytes(r.content)
-                return caminho, True
-        except Exception as e:
-            print(f"Imagem {i}, tentativa {t + 1}: {e}")
-        time.sleep(6 * (t + 1))
-    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "lavfi", "-i",
-                    "color=c=0x6b8e4e:s=720x1280", "-frames:v", "1", str(caminho)], check=True)
-    return caminho, False
-
-
+# ---------- cenários: desenhos fixos cenario_1.png a cenario_5.png ----------
 # ---------- vídeo ----------
 FILTRO = (
-    "[0:v]crop=iw:ih*0.95:0:0,split[a][b];"
+    "[0:v]split[a][b];"
     "[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:5[bg];"
     "[b]scale=1000:1780:force_original_aspect_ratio=increase,crop=1000:1780,"
     "zoompan=z='min(1+0.0007*on,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=920x1640:fps=30,"
@@ -166,16 +143,19 @@ def tempo_ass(s):
     return f"{int(h)}:{int(m):02d}:{seg:05.2f}"
 
 
-def gerar_ass(blocos, caminho):
+def gerar_ass(blocos, caminho, placas=()):
     """blocos: lista de (inicio, fala_dur, narracao). Legenda de 2 palavras por vez."""
     cab = ("[Script Info]\nScriptType: v4.00+\nPlayResX: 1080\nPlayResY: 1920\n\n"
            "[V4+ Styles]\nFormat: Name,Fontname,Fontsize,PrimaryColour,SecondaryColour,OutlineColour,"
            "BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,"
            "Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
            "Style: Padrao,Montserrat ExtraBold,96,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,"
-           "-1,0,0,0,100,100,0,0,1,7,2,8,60,60,260,1\n\n"
+           "-1,0,0,0,100,100,0,0,1,7,2,8,60,60,260,1\n"
+           "Style: Placa,Montserrat ExtraBold,82,&H00B8EBFF,&H00B8EBFF,&H00244A7A,&H00244A7A,"
+           "-1,0,0,0,100,100,0,0,3,22,0,8,90,90,560,1\n\n"
            "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n")
-    linhas = []
+    linhas = [f"Dialogue: 1,{tempo_ass(i)},{tempo_ass(i + d)},Placa,,0,0,0,,{p.upper()}"
+              for i, d, p in placas]
     for inicio, fala, texto in blocos:
         palavras = texto.split()
         grupos = [" ".join(palavras[i:i + 2]) for i in range(0, len(palavras), 2)]
@@ -191,27 +171,25 @@ def gerar_ass(blocos, caminho):
 def montar(dados):
     TMP.mkdir(exist_ok=True)
     OUT.mkdir(exist_ok=True)
-    clipes, blocos, t0, falhas = [], [], 0.0, 0
+    clipes, blocos, placas, t0 = [], [], [], 0.0
     for i, c in enumerate(dados["cenas"], 1):
         mp3 = TMP / f"voz{i:02d}.mp3"
         asyncio.run(_tts(c["narracao"], mp3))
         fala = duracao(mp3)
         dur = fala + 0.25
-        img, ok = baixar_imagem(c["cena"], i)
-        falhas += 0 if ok else 1
+        img = ROOT / f"cenario_{(i - 1) // 2 % 5 + 1}.png"
         saida = TMP / f"clipe{i:02d}.mp4"
         clipe(img, mp3, dur, saida, i - 1)
         clipes.append(saida)
         blocos.append((t0, fala, c["narracao"]))
+        placas.append((t0, dur, c["legenda"]))
         t0 += dur
         print(f"Cena {i}/{len(dados['cenas'])} pronta ({dur:.1f}s)")
-    if falhas > 3:
-        raise RuntimeError(f"{falhas} imagens falharam, abortando para não publicar vídeo ruim")
 
     (TMP / "lista.txt").write_text("".join(f"file '{p.name}'\n" for p in clipes))
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
                     "-i", "lista.txt", "-c", "copy", "sem_legenda.mp4"], cwd=TMP, check=True)
-    gerar_ass(blocos, TMP / "legenda.ass")
+    gerar_ass(blocos, TMP / "legenda.ass", placas)
     final = OUT / "short.mp4"
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", "sem_legenda.mp4",
                     "-vf", "ass=legenda.ass", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
