@@ -21,11 +21,9 @@ TEMA_FORCADO = os.environ.get("TEMA", "").strip()
 DESTINOS = [d.strip() for d in os.environ.get("DESTINOS", "youtube").split(",") if d.strip()]
 GRAPH = "https://graph.facebook.com/v25.0"
 
-PERSONAGEM = ("simple 2D cartoon character, round white head, small black dot eyes, expressive "
-              "eyebrows, straw hat with red band, patched blue shirt, brown work pants, "
-              "Brazilian rural farmer called Seu Tiao, flat vector style")
+# O Seu Tião é um desenho fixo (tiao_fechada.png / tiao_aberta.png); a IA faz só o cenário.
 CENARIO = ("painterly background, Brazilian countryside, soft brush strokes, warm golden light, "
-           "vertical 9:16, no text, no letters")
+           "vertical 9:16, empty scenery, no people, no characters, no faces, no text, no letters")
 
 
 # ---------- tema ----------
@@ -60,8 +58,8 @@ Regras:
 - Cena 1 é um gancho forte. Cena 8 tem a virada engraçada. Cena 9 traz uma moral de sabedoria.
   Cena 10 convida a se inscrever e anuncia o próximo tema.
 - "legenda": 1 a 3 palavras em maiúsculas que resumem a cena.
-- "cena": descrição visual em inglês (ação, objetos, lugar), SEM descrever o rosto ou a roupa
-  do Seu Tião.
+- "cena": descrição em inglês SOMENTE do cenário e dos objetos, sem nenhuma pessoa, animal
+  falante ou personagem, e sem citar o Seu Tião. Deixe o objeto principal grande, no centro e na metade de cima.
 - Explique a modernidade de forma correta, sem inventar fatos.
 Responda SOMENTE com JSON: {{"titulo": "até 70 caracteres, sem hashtag", "descricao": "2 linhas",
 "cenas": [{{"narracao": "", "legenda": "", "cena": ""}}]}}"""
@@ -108,7 +106,7 @@ def duracao(caminho):
 # ---------- imagens ----------
 def baixar_imagem(cena, i):
     caminho = TMP / f"cena{i:02d}.jpg"
-    prompt = f"{PERSONAGEM}, {cena}, {CENARIO}"
+    prompt = f"2D cartoon background illustration, {cena}, {CENARIO}"
     url = ("https://image.pollinations.ai/prompt/" + urllib.parse.quote(prompt) +
            f"?width=720&height=1280&nologo=true&seed={1000 + i}")
     for t in range(4):
@@ -127,18 +125,35 @@ def baixar_imagem(cena, i):
 
 # ---------- vídeo ----------
 FILTRO = (
-    "[0:v]split[a][b];"
+    "[0:v]crop=iw:ih*0.95:0:0,split[a][b];"
     "[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=30:5[bg];"
     "[b]scale=1000:1780:force_original_aspect_ratio=increase,crop=1000:1780,"
     "zoompan=z='min(1+0.0007*on,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=920x1640:fps=30,"
     "pad=936:1656:8:8:white[fg];"
-    "[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]")
+    "[bg][fg]overlay=(W-w)/2:(H-h)/2[base];"
+    "{lado}"
+    "[base][c]overlay=x='{x}':y='{y}'[p];"
+    "[p][o]overlay=x='{x}':y='{y}':enable='lt(t,{fala})*lt(mod(t,0.36),0.18)',"
+    "format=yuv420p[v]")
+
+POSES = ["abertos", "apontando", "pensando", "parado", "apontando"]
 
 
-def clipe(img, audio, dur, saida):
+def clipe(img, audio, dur, saida, n=0):
+    pose = POSES[n % len(POSES)]
+    direita = n % 2 == 1  # alterna o lado em que o Seu Tião entra
+    fala = f"{dur - 0.25:.3f}"
+    lado = ("[2:v]hflip[c];[3:v]hflip[o];" if direita else "[2:v]null[c];[3:v]null[o];")
+    x = "W-(w+20)*min(t/0.4,1)" if direita else "-w+(w+20)*min(t/0.4,1)"
+    y = f"880-16*abs(sin(t*7))*lt(t,{fala})"
+    filtro = (FILTRO.replace("{lado}", lado).replace("{x}", x).replace("{y}", y)
+              .replace("{fala}", fala))
     subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
                     "-loop", "1", "-framerate", "30", "-t", f"{dur:.3f}", "-i", str(img),
-                    "-i", str(audio), "-filter_complex", FILTRO,
+                    "-i", str(audio),
+                    "-i", str(ROOT / f"tiao_{pose}_fechada.png"),
+                    "-i", str(ROOT / f"tiao_{pose}_aberta.png"),
+                    "-filter_complex", filtro,
                     "-map", "[v]", "-map", "1:a", "-af", "apad", "-t", f"{dur:.3f}", "-r", "30",
                     "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
                     "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2", str(saida)],
@@ -158,7 +173,7 @@ def gerar_ass(blocos, caminho):
            "BackColour,Bold,Italic,Underline,StrikeOut,ScaleX,ScaleY,Spacing,Angle,BorderStyle,"
            "Outline,Shadow,Alignment,MarginL,MarginR,MarginV,Encoding\n"
            "Style: Padrao,Montserrat ExtraBold,96,&H00FFFFFF,&H00FFFFFF,&H00000000,&H64000000,"
-           "-1,0,0,0,100,100,0,0,1,7,2,5,60,60,0,1\n\n"
+           "-1,0,0,0,100,100,0,0,1,7,2,8,60,60,260,1\n\n"
            "[Events]\nFormat: Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text\n")
     linhas = []
     for inicio, fala, texto in blocos:
@@ -185,7 +200,7 @@ def montar(dados):
         img, ok = baixar_imagem(c["cena"], i)
         falhas += 0 if ok else 1
         saida = TMP / f"clipe{i:02d}.mp4"
-        clipe(img, mp3, dur, saida)
+        clipe(img, mp3, dur, saida, i - 1)
         clipes.append(saida)
         blocos.append((t0, fala, c["narracao"]))
         t0 += dur
