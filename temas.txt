@@ -1,0 +1,13 @@
+# Um tema por linha. O pipeline usa o primeiro que ainda não foi publicado.
+A Inteligência Artificial
+O Pix
+O Wi-Fi
+A nuvem (cloud) onde ficam as fotos
+Carro elétrico
+Aplicativo de delivery
+O algoritmo das redes sociais
+Golpe de WhatsApp
+Reconhecimento facial no celular
+Assistente de voz (Alexa e Google)
+QR Code
+Videochamada
