@@ -1,7 +1,7 @@
 """Pipeline do canal caipira (Seu Tião): tema -> roteiro (Gemini) -> voz (edge-tts)
 -> imagens por cena -> vídeo 1080x1920 (ffmpeg) -> YouTube.
 Roda inteiro no GitHub Actions."""
-import asyncio, json, os, pathlib, subprocess, sys, time
+import asyncio, base64, json, os, pathlib, re, subprocess, sys, time
 
 import edge_tts
 import requests
@@ -15,6 +15,10 @@ GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 MODELOS = [m.strip() for m in os.environ.get(
     "GEMINI_MODELS", "gemini-3.5-flash-lite,gemini-flash-latest,gemini-3.1-flash-lite").split(",")]
 VOZ = os.environ.get("VOZ", "pt-BR-AntonioNeural")
+MODELO_VOZ = os.environ.get("MODELO_VOZ", "gemini-3.8-flash-tts")
+VOZ_GEMINI = os.environ.get("VOZ_GEMINI", "Algenib")  # voz masculina rouca
+ESTILO = ("Fale em português do Brasil como um velho lavrador do interior de São Paulo, com sotaque "
+          "caipira bem marcado, R puxado, devagar, tom bem-humorado de contador de causos")
 PRIVACY = os.environ.get("PRIVACY_STATUS", "private")
 TESTAR = os.environ.get("TESTAR", "0") == "1"
 TEMA_FORCADO = os.environ.get("TEMA", "").strip()
@@ -91,6 +95,63 @@ def gerar_roteiro(tema):
 # ---------- voz ----------
 async def _tts(texto, caminho):
     await edge_tts.Communicate(texto, VOZ, rate="-5%", pitch="-8Hz").save(str(caminho))
+
+
+TROCAS = {"você": "ocê", "vocês": "ocês", "para": "pra", "está": "tá", "estão": "tão", "estou": "tô",
+          "mulher": "muié", "melhor": "mió", "olha": "óia", "trabalho": "trabaio", "filho": "fio",
+          "vamos": "vamo", "também": "tamém", "quer": "qué", "qualquer": "qualqué"}
+
+
+def caipirar(texto):
+    """Muda só o que é FALADO; a legenda continua com a escrita normal."""
+    def troca(m):
+        p = m.group(0)
+        n = TROCAS.get(p.lower())
+        if n is None:
+            n = re.sub(r"^(\w{2,}[aei])ndo$", r"\1no", p)              # falando -> falano
+            n = re.sub(r"^(\w{2,})([aei])r$",                          # falar -> falá
+                       lambda g: g[1] + {"a": "á", "e": "ê", "i": "í"}[g[2].lower()], n)
+        return n[0].upper() + n[1:] if p[0].isupper() else n
+    return re.sub(r"\w+", troca, texto)
+
+
+def _voz_gemini(texto, caminho):
+    for tentativa in range(4):
+        r = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{MODELO_VOZ}:generateContent",
+            headers={"x-goog-api-key": GEMINI_KEY},
+            json={"contents": [{"role": "user", "parts": [{"text": texto, "speech_metadata": {"style": ESTILO}}]}],
+                  "generationConfig": {"responseModalities": ["AUDIO"],
+                                       "speechConfig": {"voiceConfig": {"voice": VOZ_GEMINI}}}},
+            timeout=120)
+        if r.status_code in (429, 500, 503) and tentativa < 3:
+            time.sleep(30)
+            continue
+        if not r.ok:
+            raise RuntimeError(f"{r.status_code}: {r.text[:300]}")
+        audio = r.json()["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
+        caminho.write_bytes(base64.b64decode(audio))
+        return
+
+
+def gerar_vozes(cenas):
+    """Todas as cenas com a mesma voz: se o Gemini falhar, refaz tudo com a voz reserva."""
+    textos = [caipirar(c["narracao"]) for c in cenas]
+    try:
+        arquivos = []
+        for i, t in enumerate(textos, 1):
+            arquivos.append(TMP / f"voz{i:02d}.wav")
+            _voz_gemini(t, arquivos[-1])
+            duracao(arquivos[-1])  # confere se o áudio é válido
+            print(f"Voz {i}/{len(textos)} (Gemini)")
+        return arquivos
+    except Exception as e:
+        print("Voz do Gemini falhou, usando a voz reserva:", e)
+    arquivos = []
+    for i, t in enumerate(textos, 1):
+        arquivos.append(TMP / f"voz{i:02d}.mp3")
+        asyncio.run(_tts(t, arquivos[-1]))
+    return arquivos
 
 
 def duracao(caminho):
@@ -172,9 +233,9 @@ def montar(dados):
     TMP.mkdir(exist_ok=True)
     OUT.mkdir(exist_ok=True)
     clipes, blocos, placas, t0 = [], [], [], 0.0
+    audios = gerar_vozes(dados["cenas"])
     for i, c in enumerate(dados["cenas"], 1):
-        mp3 = TMP / f"voz{i:02d}.mp3"
-        asyncio.run(_tts(c["narracao"], mp3))
+        mp3 = audios[i - 1]
         fala = duracao(mp3)
         dur = fala + 0.25
         img = ROOT / f"cenario_{(i - 1) // 2 % 5 + 1}.png"
