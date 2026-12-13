@@ -1,7 +1,7 @@
 """Pipeline do canal caipira (Seu Tião): tema -> roteiro (Gemini) -> voz (edge-tts)
 -> imagens por cena -> vídeo 1080x1920 (ffmpeg) -> YouTube.
 Roda inteiro no GitHub Actions."""
-import asyncio, base64, json, os, pathlib, re, subprocess, sys, time
+import asyncio, base64, csv, io, json, os, pathlib, re, subprocess, sys, time
 
 import edge_tts
 import requests
@@ -19,6 +19,7 @@ MODELO_VOZ = os.environ.get("MODELO_VOZ", "gemini-3.8-flash-tts")
 VOZ_GEMINI = os.environ.get("VOZ_GEMINI", "Algenib")  # voz masculina rouca
 ESTILO = ("Fale em português do Brasil como um velho lavrador do interior de São Paulo, com sotaque "
           "caipira bem marcado, R puxado, devagar, tom bem-humorado de contador de causos")
+SHEET_ID = os.environ.get("SHEET_ID") or "14HEd8TSmgg8YfTFHQTFLQyYutFEPFzo5Oec_Md_XX3Y"
 PRIVACY = os.environ.get("PRIVACY_STATUS", "private")
 TESTAR = os.environ.get("TESTAR", "0") == "1"
 TEMA_FORCADO = os.environ.get("TEMA", "").strip()
@@ -27,19 +28,39 @@ GRAPH = "https://graph.facebook.com/v25.0"
 
 # O Seu Tião é um desenho fixo (tiao_fechada.png / tiao_aberta.png); a IA faz só o cenário.
 # ---------- tema ----------
-def proximo_tema():
+def lista_de_temas():
+    """Coluna A da planilha do Google (compartilhada como leitor). Se falhar, usa o temas.txt."""
+    try:
+        r = requests.get(f"https://docs.google.com/spreadsheets/d/{SHEET_ID}/export?format=csv", timeout=60)
+        r.raise_for_status()
+        if "text/csv" not in r.headers.get("content-type", ""):
+            raise RuntimeError("a planilha não está compartilhada como 'qualquer pessoa com o link'")
+        linhas = csv.reader(io.StringIO(r.content.decode("utf-8-sig")))
+        temas = [l[0].strip() for l in linhas if l and l[0].strip()]
+        temas = [t for t in temas if t.lower() != "tema"]
+        if not temas:
+            raise RuntimeError("planilha vazia")
+        print(f"{len(temas)} temas lidos da planilha")
+        return temas
+    except Exception as e:
+        print("Não li a planilha, usando temas.txt:", e)
+        linhas = (ROOT / "temas.txt").read_text(encoding="utf-8").splitlines()
+        return [l.strip() for l in linhas if l.strip() and not l.strip().startswith("#")]
+
+
+def escolher_temas():
+    """Devolve (tema do vídeo, tema seguinte)."""
+    usados = json.loads(ESTADO.read_text(encoding="utf-8")) if ESTADO.exists() else []
+    fila = [t for t in lista_de_temas() if t not in usados and t != TEMA_FORCADO]
     if TEMA_FORCADO:
-        return TEMA_FORCADO
-    usados = json.loads(ESTADO.read_text()) if ESTADO.exists() else []
-    for linha in (ROOT / "temas.txt").read_text(encoding="utf-8").splitlines():
-        t = linha.strip()
-        if t and not t.startswith("#") and t not in usados:
-            return t
-    sys.exit("Sem temas pendentes em temas.txt")
+        fila.insert(0, TEMA_FORCADO)
+    if not fila:
+        sys.exit("Sem temas pendentes")
+    return fila[0], (fila[1] if len(fila) > 1 else "")
 
 
 def marcar_usado(tema):
-    usados = json.loads(ESTADO.read_text()) if ESTADO.exists() else []
+    usados = json.loads(ESTADO.read_text(encoding="utf-8")) if ESTADO.exists() else []
     usados.append(tema)
     ESTADO.parent.mkdir(exist_ok=True)
     ESTADO.write_text(json.dumps(usados, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -56,7 +77,7 @@ Regras:
 - "narracao": português do Brasil, sotaque leve (no máximo um "nóis" ou "uai" no vídeo todo),
   uma frase por cena com até 14 palavras. Total entre 90 e 115 palavras.
 - Cena 1 é um gancho forte. Cena 8 tem a virada engraçada. Cena 9 traz uma moral de sabedoria.
-  Cena 10 convida a se inscrever e anuncia o próximo tema.
+  Cena 10 convida a se inscrever. {chamada}
 - "legenda": 1 a 3 palavras em maiúsculas que resumem a cena.
 - "cena": descrição em inglês SOMENTE do cenário e dos objetos, sem nenhuma pessoa, animal
   falante ou personagem, e sem citar o Seu Tião. Deixe o objeto principal grande, no centro e na metade de cima.
@@ -65,7 +86,9 @@ Responda SOMENTE com JSON: {{"titulo": "até 70 caracteres, sem hashtag", "descr
 "cenas": [{{"narracao": "", "legenda": "", "cena": ""}}]}}"""
 
 
-def gerar_roteiro(tema):
+def gerar_roteiro(tema, seguinte=""):
+    chamada = (f'Nela, anuncie que o próximo causo é sobre "{seguinte}".' if seguinte
+               else "Não anuncie o próximo tema.")
     ultimo = None
     for modelo in MODELOS:
         for _ in range(2):
@@ -73,7 +96,7 @@ def gerar_roteiro(tema):
                 r = requests.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent",
                     params={"key": GEMINI_KEY},
-                    json={"contents": [{"parts": [{"text": PROMPT.format(tema=tema)}]}],
+                    json={"contents": [{"parts": [{"text": PROMPT.format(tema=tema, chamada=chamada)}]}],
                           "generationConfig": {"responseMimeType": "application/json",
                                                "temperature": 0.9}},
                     timeout=90)
@@ -317,11 +340,14 @@ def enviar_instagram(video, legenda):
 
 
 def main():
-    tema = proximo_tema()
-    print("Tema:", tema)
-    dados = gerar_roteiro(tema)
+    tema, seguinte = escolher_temas()
+    print("Tema:", tema, "| próximo:", seguinte or "-")
+    dados = gerar_roteiro(tema, seguinte)
     OUT.mkdir(exist_ok=True)
     (OUT / "roteiro.json").write_text(json.dumps(dados, ensure_ascii=False, indent=1), encoding="utf-8")
+    (OUT / "titulo_descricao.txt").write_text(
+        f"TÍTULO:\n{dados['titulo']} #Shorts\n\nDESCRIÇÃO:\n{dados['descricao']}\n\n"
+        "#Shorts #humor #caipira #tecnologia\n", encoding="utf-8")
     video = montar(dados)
     if TESTAR:
         print("Modo teste: não publicou. Baixe o vídeo em Artifacts.")
