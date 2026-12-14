@@ -152,6 +152,25 @@ def caipirar(texto):
     return re.sub(r"\w+", troca, texto)
 
 
+def _resumo_erro_gemini(r):
+    """Resume o erro do Gemini mostrando QUAL cota estourou e quando tenta de novo (o corte em 300
+    caracteres escondia justamente essa parte)."""
+    try:
+        e = r.json()["error"]
+    except Exception:
+        return f"{r.status_code}: {r.text[:1500]}"
+    partes = [f"{r.status_code} {e.get('status', '')}".strip(), (e.get("message") or "").strip()[:1200]]
+    for d in e.get("details", []):
+        tipo = d.get("@type", "")
+        if tipo.endswith("QuotaFailure"):
+            for v in d.get("violations", []):
+                partes.append(f"cota: {v.get('quotaId') or v.get('quotaMetric')} "
+                              f"{v.get('quotaDimensions', '')}".strip())
+        elif tipo.endswith("RetryInfo") and d.get("retryDelay"):
+            partes.append(f"tentar de novo em: {d['retryDelay']}")
+    return " | ".join(x for x in partes if x)
+
+
 def _voz_gemini(texto, caminho):
     for tentativa in range(4):
         r = requests.post(
@@ -166,7 +185,7 @@ def _voz_gemini(texto, caminho):
             time.sleep(30)
             continue
         if not r.ok:
-            raise RuntimeError(f"{r.status_code}: {r.text[:300]}")
+            raise RuntimeError(_resumo_erro_gemini(r))
         audio = r.json()["candidates"][0]["content"]["parts"][0]["inlineData"]["data"]
         caminho.write_bytes(base64.b64decode(audio))
         return
