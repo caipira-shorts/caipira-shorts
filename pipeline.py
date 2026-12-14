@@ -24,6 +24,8 @@ PRIVACY = os.environ.get("PRIVACY_STATUS", "private")
 # 0 = o vídeo fica privado até você aprovar. N > 0 = sobe privado e o YouTube o torna
 # público sozinho daqui a N horas (você revisa nesse intervalo e apaga se não gostar).
 HORAS_ATE_PUBLICAR = float(os.environ.get("HORAS_ATE_PUBLICAR") or 0)
+# Trava de fila: se já houver tantos vídeos privados esperando aprovação, não gera outro (0 = sem trava).
+MAX_PRIVADOS_PENDENTES = int(os.environ.get("MAX_PRIVADOS_PENDENTES") or 0)
 TESTAR = os.environ.get("TESTAR", "0") == "1"
 # A voz reserva (sem sotaque) só vale em testes. Em execução real o vídeo NÃO é publicado sem a voz
 # do Gemini: o script aborta antes do upload e sem gastar o tema. Use PERMITIR_VOZ_RESERVA=1 para liberar.
@@ -333,7 +335,7 @@ def _upload_retomavel(url, video):
     raise RuntimeError("Upload para o YouTube falhou depois de várias tentativas")
 
 
-def enviar(video, titulo, descricao):
+def _token_youtube():
     tok = requests.post("https://oauth2.googleapis.com/token", data={
         "client_id": os.environ["YT_CLIENT_ID"],
         "client_secret": os.environ["YT_CLIENT_SECRET"],
@@ -345,7 +347,41 @@ def enviar(video, titulo, descricao):
             dica = (" -> o YT_REFRESH_TOKEN expirou ou foi revogado. Se o app OAuth está em 'Testing', "
                     "o token dura só 7 dias: mude para 'In production' e gere um token novo.")
         raise RuntimeError(f"Falha ao renovar o token do YouTube ({tok.status_code}): {tok.text[:200]}{dica}")
-    auth = {"Authorization": "Bearer " + tok.json()["access_token"]}
+    return tok.json()["access_token"]
+
+
+def privados_pendentes():
+    """Conta os vídeos privados do canal que esperam aprovação (ignora os agendados, que vão
+    ao ar sozinhos). Devolve None se não conseguir contar: nesse caso a trava não bloqueia."""
+    try:
+        auth = {"Authorization": "Bearer " + _token_youtube()}
+        base = "https://www.googleapis.com/youtube/v3"
+        ch = requests.get(f"{base}/channels", headers=auth, timeout=60,
+                          params={"part": "contentDetails", "mine": "true"})
+        if ch.status_code == 403:
+            print("Trava de fila desligada: o token não tem permissão de leitura. Gere o refresh token "
+                  "com os dois escopos (youtube.upload e youtube.readonly) para ativá-la.")
+            return None
+        ch.raise_for_status()
+        uploads = ch.json()["items"][0]["contentDetails"]["relatedPlaylists"]["uploads"]
+        it = requests.get(f"{base}/playlistItems", headers=auth, timeout=60,
+                          params={"part": "contentDetails", "playlistId": uploads, "maxResults": 50})
+        it.raise_for_status()
+        ids = [i["contentDetails"]["videoId"] for i in it.json().get("items", [])]
+        if not ids:
+            return 0
+        vs = requests.get(f"{base}/videos", headers=auth, timeout=60,
+                          params={"part": "status", "id": ",".join(ids)})
+        vs.raise_for_status()
+        return sum(1 for v in vs.json().get("items", [])
+                   if v["status"]["privacyStatus"] == "private" and not v["status"].get("publishAt"))
+    except Exception as e:
+        print("Não consegui contar os vídeos privados, seguindo sem a trava:", e)
+        return None
+
+
+def enviar(video, titulo, descricao):
+    auth = {"Authorization": "Bearer " + _token_youtube()}
     status = {"privacyStatus": PRIVACY, "selfDeclaredMadeForKids": False}
     if HORAS_ATE_PUBLICAR > 0:
         quando = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=HORAS_ATE_PUBLICAR)
@@ -396,7 +432,28 @@ def enviar_instagram(video, legenda):
     return pub.json()["id"]
 
 
+def fila_cheia():
+    """True se a trava manda pular esta execução (antes de gastar tema, Gemini ou tempo)."""
+    if TESTAR or MAX_PRIVADOS_PENDENTES <= 0 or "youtube" not in DESTINOS:
+        return False
+    n = privados_pendentes()
+    if n is None or n < MAX_PRIVADOS_PENDENTES:
+        if n is not None:
+            print(f"Fila de aprovação: {n} privado(s) de no máximo {MAX_PRIVADOS_PENDENTES}.")
+        return False
+    msg = (f"Fila cheia: {n} vídeo(s) privado(s) esperando aprovação (limite {MAX_PRIVADOS_PENDENTES}). "
+           "Nada foi gerado e nenhum tema foi gasto. Aprove ou apague vídeos no YouTube Studio.")
+    print(msg)
+    resumo = os.environ.get("GITHUB_STEP_SUMMARY")
+    if resumo:
+        with open(resumo, "a", encoding="utf-8") as f:
+            f.write(f"### ⏸️ Publicação pausada\n{msg}\n")
+    return True
+
+
 def main():
+    if fila_cheia():
+        return
     tema, seguinte = escolher_temas()
     print("Tema:", tema, "| próximo:", seguinte or "-")
     dados = gerar_roteiro(tema, seguinte)
