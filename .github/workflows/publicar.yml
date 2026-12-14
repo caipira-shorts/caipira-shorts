@@ -55,6 +55,9 @@ jobs:
           # 0 = se a voz do Gemini falhar, o job para sem publicar (o horário seguinte tenta de novo).
           # 1 = aceita a voz reserva, sem sotaque. Em modo teste a reserva sempre vale.
           PERMITIR_VOZ_RESERVA: "0"
+          # Trava: com este nº de vídeos privados esperando aprovação, a execução pausa sem gastar
+          # tema nem cota do Gemini. 0 = sem trava. Exige o escopo youtube.readonly no token.
+          MAX_PRIVADOS_PENDENTES: "6"
           TESTAR: ${{ (github.event_name == 'workflow_dispatch' && inputs.testar) && '1' || '0' }}
           TEMA: ${{ inputs.tema }}
         run: python pipeline.py
