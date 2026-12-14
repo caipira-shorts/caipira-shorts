@@ -49,6 +49,12 @@ jobs:
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
           DESTINOS: youtube   # troque por youtube,instagram quando o Instagram estiver pronto
           PRIVACY_STATUS: private
+          # 0 = fica privado até você aprovar no YouTube Studio.
+          # Ex.: 12 = sobe privado e vira público sozinho em 12h (apague antes se não gostar).
+          HORAS_ATE_PUBLICAR: "0"
+          # 0 = se a voz do Gemini falhar, o job para sem publicar (o horário seguinte tenta de novo).
+          # 1 = aceita a voz reserva, sem sotaque. Em modo teste a reserva sempre vale.
+          PERMITIR_VOZ_RESERVA: "0"
           TESTAR: ${{ (github.event_name == 'workflow_dispatch' && inputs.testar) && '1' || '0' }}
           TEMA: ${{ inputs.tema }}
         run: python pipeline.py
@@ -62,9 +68,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      # Em modo teste não grava o estado, para não gastar temas da lista
+      # always(): se o vídeo já subiu e a execução falhou depois (ex.: timeout), o tema ainda é gravado.
+      # Em modo teste não grava; sem mudança em estado/ também não commita nada.
       - name: Salvar estado dos temas
-        if: success() && !(github.event_name == 'workflow_dispatch' && inputs.testar)
+        if: always() && !(github.event_name == 'workflow_dispatch' && inputs.testar)
         run: |
           git config user.name "github-actions"
           git config user.email "actions@users.noreply.github.com"
