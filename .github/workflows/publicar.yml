@@ -2,7 +2,9 @@ name: publicar-caipira
 
 on:
   schedule:
-    - cron: "17 12,22 * * *"   # 2 vídeos por dia (UTC) = 09:17 e 19:17 em Brasília
+    # 1 vídeo por dia (12:17 UTC = 09:17 em Brasília). A cota gratuita da voz do Gemini é de 10
+    # chamadas por dia e cada vídeo usa 10 (uma por cena), então só cabe 1 vídeo por dia.
+    - cron: "17 12 * * *"
   workflow_dispatch:
     inputs:
       tema:
