@@ -18,7 +18,7 @@ VOZ = os.environ.get("VOZ", "pt-BR-AntonioNeural")
 MODELO_VOZ = os.environ.get("MODELO_VOZ", "gemini-3.8-flash-tts")
 VOZ_GEMINI = os.environ.get("VOZ_GEMINI", "Algenib")  # voz masculina rouca
 ESTILO = ("Fale em português do Brasil como um velho lavrador do interior de São Paulo, com sotaque "
-          "caipira bem marcado, R puxado, devagar, tom bem-humorado de contador de causos")
+          "caipira muito carregado do começo ao fim, R bem puxado e enrolado (porrta, carrne, verrde), nunca em sotaque neutro, devagar, tom bem-humorado de contador de causos, fazendo uma pausa longa de um segundo entre um parágrafo e outro")
 SHEET_ID = os.environ.get("SHEET_ID") or "14HEd8TSmgg8YfTFHQTFLQyYutFEPFzo5Oec_Md_XX3Y"
 PRIVACY = os.environ.get("PRIVACY_STATUS", "private")
 # 0 = o vídeo fica privado até você aprovar. N > 0 = sobe privado e o YouTube o torna
@@ -27,9 +27,9 @@ HORAS_ATE_PUBLICAR = float(os.environ.get("HORAS_ATE_PUBLICAR") or 0)
 # Trava de fila: se já houver tantos vídeos privados esperando aprovação, não gera outro (0 = sem trava).
 MAX_PRIVADOS_PENDENTES = int(os.environ.get("MAX_PRIVADOS_PENDENTES") or 0)
 TESTAR = os.environ.get("TESTAR", "0") == "1"
-# A voz reserva (sem sotaque) só vale em testes. Em execução real o vídeo NÃO é publicado sem a voz
-# do Gemini: o script aborta antes do upload e sem gastar o tema. Use PERMITIR_VOZ_RESERVA=1 para liberar.
-PERMITIR_VOZ_RESERVA = TESTAR or os.environ.get("PERMITIR_VOZ_RESERVA", "0") == "1"
+# A voz do Seu Tião é sempre a caipira do Gemini. Se ela falhar, o script para, mesmo em teste.
+# A voz reserva (sem sotaque) só entra com PERMITIR_VOZ_RESERVA=1.
+PERMITIR_VOZ_RESERVA = os.environ.get("PERMITIR_VOZ_RESERVA", "0") == "1"
 TEMA_FORCADO = os.environ.get("TEMA", "").strip()
 DESTINOS = [d.strip() for d in os.environ.get("DESTINOS", "youtube").split(",") if d.strip()]
 GRAPH = "https://graph.facebook.com/v25.0"
@@ -191,17 +191,60 @@ def _voz_gemini(texto, caminho):
         return
 
 
+def _silencios(caminho):
+    """Lista (início, fim) das pausas do áudio, ignorando o começo e o fim do arquivo."""
+    log = subprocess.run(["ffmpeg", "-i", str(caminho), "-af", "silencedetect=noise=-35dB:d=0.25",
+                          "-f", "null", "-"], capture_output=True, text=True, check=True).stderr
+    inicios = [float(x) for x in re.findall(r"silence_start: (-?[\d.]+)", log)]
+    fins = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", log)]
+    total = duracao(caminho)
+    return [(i, f) for i, f in zip(inicios, fins) if i > 0.2 and f < total - 0.2]
+
+
+def _dividir_audio(completo, textos):
+    """Corta a narração única em um arquivo por cena, nas pausas entre as frases."""
+    total, n = duracao(completo), len(textos)
+    pausas = _silencios(completo)
+    if len(pausas) < n - 1:
+        raise RuntimeError(f"achei só {len(pausas)} pausas para separar {n} cenas")
+    letras = sum(len(t) for t in textos)
+    esperado = [total * sum(len(t) for t in textos[:k]) / letras for k in range(1, n)]
+
+    def custo(k, j):  # perto de onde a frase deve acabar; pausa longa conta a favor
+        ini, fim = pausas[j]
+        return abs((ini + fim) / 2 - esperado[k]) - 6 * (fim - ini)
+
+    # escolhe n-1 pausas, em ordem, com o menor custo somado
+    melhor = {j: (custo(0, j), [j]) for j in range(len(pausas))}
+    for k in range(1, n - 1):
+        novo = {}
+        for j in range(k, len(pausas)):
+            antes = [melhor[i] for i in melhor if i < j]
+            if antes:
+                c, caminho_ = min(antes)
+                novo[j] = (c + custo(k, j), caminho_ + [j])
+        melhor = novo
+    escolhidas = [pausas[j] for j in min(melhor.values())[1]]
+
+    inicios = [0.0] + [max(fim - 0.08, 0) for _, fim in escolhidas]
+    fins = [ini + 0.12 for ini, _ in escolhidas] + [total]
+    arquivos = []
+    for i, (ini, fim) in enumerate(zip(inicios, fins), 1):
+        arquivos.append(TMP / f"voz{i:02d}.wav")
+        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(completo),
+                        "-ss", f"{ini:.3f}", "-to", f"{fim:.3f}", str(arquivos[-1])], check=True)
+    return arquivos
+
+
 def gerar_vozes(cenas):
-    """Todas as cenas com a mesma voz. Se o Gemini falhar: em teste refaz tudo com a voz reserva;
-    em execução real aborta, para nunca publicar um vídeo sem o sotaque do Seu Tião."""
+    """Uma única chamada ao Gemini para o vídeo inteiro (a cota gratuita é de 10 por dia), depois
+    corta por cena. Se falhar, para: nenhum vídeo sai sem o sotaque do Seu Tião."""
     textos = [caipirar(c["narracao"]) for c in cenas]
     try:
-        arquivos = []
-        for i, t in enumerate(textos, 1):
-            arquivos.append(TMP / f"voz{i:02d}.wav")
-            _voz_gemini(t, arquivos[-1])
-            duracao(arquivos[-1])  # confere se o áudio é válido
-            print(f"Voz {i}/{len(textos)} (Gemini)")
+        completo = TMP / "narracao.wav"
+        _voz_gemini("\n\n".join(textos), completo)
+        arquivos = _dividir_audio(completo, textos)
+        print(f"Voz do Gemini pronta: 1 chamada, {len(arquivos)} cenas")
         return arquivos
     except Exception as e:
         if not PERMITIR_VOZ_RESERVA:
